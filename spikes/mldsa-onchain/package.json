@@ -1,0 +1,13 @@
+{
+  "name": "ballotra-spike-mldsa-onchain",
+  "private": true,
+  "type": "module",
+  "description": "Phase 0 spike (b): ML-DSA-87 signed off-chain in Rust, verified on QoreChain testnet through the pqcVerify precompile.",
+  "scripts": {
+    "spike": "node check-testnet.mjs"
+  },
+  "dependencies": {
+    "@qorechain/pqc": "0.2.3",
+    "viem": "2.21.57"
+  }
+}
