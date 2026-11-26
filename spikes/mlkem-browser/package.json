@@ -1,0 +1,19 @@
+{
+  "name": "ballotra-spike-mlkem-browser",
+  "private": true,
+  "type": "module",
+  "description": "Phase 0 spike (a): ML-KEM-1024 seal/unseal with @qorechain/qoreseal inside a real browser, plus the full ballot path (AES-GCM + Shamir 2-of-3).",
+  "scripts": {
+    "dev": "vite",
+    "spike": "node run-in-browser.mjs"
+  },
+  "dependencies": {
+    "@qorechain/qoreseal": "0.1.0",
+    "shamir-secret-sharing": "0.0.4"
+  },
+  "devDependencies": {
+    "playwright-core": "1.49.1",
+    "typescript": "5.6.3",
+    "vite": "6.0.7"
+  }
+}
