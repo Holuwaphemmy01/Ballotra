@@ -8,6 +8,7 @@ import {
     ElectionConfig,
     ElectionStatus,
     ElectionSummary,
+    Registrar,
     Unauthorized,
     InvalidAddress,
     ElectionNotFound,
@@ -30,6 +31,7 @@ contract ElectionTest is Test {
     address internal owner = address(this);
     address internal relayer = makeAddr("relayer");
     address internal organiser = makeAddr("organiser");
+    address internal registrar = makeAddr("registrar");
     address internal stranger = makeAddr("stranger");
 
     event ElectionCreated(
@@ -254,6 +256,35 @@ contract ElectionTest is Test {
         ballotra.createElection(cfg);
     }
 
+    function _lockRoll(bytes32 id) internal {
+        Registrar[] memory regs = new Registrar[](1);
+        regs[0] = Registrar({addr: registrar, pqcKeyHash: bytes32(0)});
+        bytes32 root = keccak256("test-roll-root");
+
+        vm.prank(organiser);
+        ballotra.setRegistrars(id, regs, 1);
+
+        vm.prank(organiser);
+        ballotra.proposeRoll(id, root, 100);
+
+        vm.prank(registrar);
+        ballotra.approveRoll(id, root, 100);
+    }
+
+    function test_CannotOpenWithoutLockedRoll() public {
+        uint64 openTime = uint64(block.timestamp + 1 hours);
+        uint64 closeTime = uint64(block.timestamp + 5 hours);
+
+        vm.prank(organiser);
+        bytes32 id = ballotra.createElection(_studentUnionConfig(openTime, closeTime));
+
+        vm.prank(organiser);
+        vm.expectRevert(
+            abi.encodeWithSelector(InvalidElectionStatus.selector, id, ElectionStatus.Draft, ElectionStatus.RollLocked)
+        );
+        ballotra.openElection(id);
+    }
+
     function test_UpdateDraftAndLockAfterOpen() public {
         uint64 openTime = uint64(block.timestamp + 1 hours);
         uint64 closeTime = uint64(block.timestamp + 5 hours);
@@ -277,7 +308,8 @@ contract ElectionTest is Test {
         vm.expectRevert(Unauthorized.selector);
         ballotra.updateElectionDraft(id, updated);
 
-        // Open the election, then draft updates must fail
+        // Lock roll and open the election, then draft updates must fail
+        _lockRoll(id);
         vm.prank(organiser);
         ballotra.openElection(id);
 
@@ -295,11 +327,12 @@ contract ElectionTest is Test {
 
         vm.prank(organiser);
         bytes32 id = ballotra.createElection(_studentUnionConfig(openTime, closeTime));
+        _lockRoll(id);
 
         // Open before openTime starts (scheduled open)
         vm.prank(relayer);
         vm.expectEmit(true, false, false, true, address(ballotra));
-        emit ElectionStatusChanged(id, ElectionStatus.Draft, ElectionStatus.Open, relayer, "");
+        emit ElectionStatusChanged(id, ElectionStatus.RollLocked, ElectionStatus.Open, relayer, "");
         ballotra.openElection(id);
 
         // Not live until openTime arrives
@@ -337,6 +370,7 @@ contract ElectionTest is Test {
 
         vm.prank(organiser);
         bytes32 id = ballotra.createElection(_studentUnionConfig(openTime, closeTime));
+        _lockRoll(id);
 
         vm.warp(closeTime);
         vm.prank(organiser);
@@ -372,6 +406,7 @@ contract ElectionTest is Test {
         // Cannot cancel once Open
         vm.prank(organiser);
         bytes32 id2 = ballotra.createElection(_coopConfig(openTime, closeTime));
+        _lockRoll(id2);
         vm.prank(organiser);
         ballotra.openElection(id2);
 

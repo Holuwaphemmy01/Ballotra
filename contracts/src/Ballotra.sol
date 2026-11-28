@@ -7,6 +7,8 @@ import {
     ElectionConfig,
     ElectionStatus,
     ElectionSummary,
+    Registrar,
+    RollStatus,
     Unauthorized,
     InvalidAddress,
     ElectionNotFound,
@@ -20,17 +22,44 @@ import {
     InvalidOptionText,
     InvalidMaxChoices,
     VotingWindowStillOpen,
-    VotingWindowEnded
+    VotingWindowEnded,
+    InvalidRegistrarCount,
+    InvalidRegistrarThreshold,
+    DuplicateRegistrar,
+    OrganiserCannotBeRegistrar,
+    RegistrarsNotConfigured,
+    RollNotProposed,
+    RollAlreadyLocked,
+    InvalidRollRoot,
+    InvalidEligibleCount,
+    RollProposalMismatch,
+    NotRegistrar,
+    AlreadyApprovedRoll,
+    InvalidApprovalSignature,
+    PqcKeyNotConfigured
 } from "./ElectionTypes.sol";
 
 /// @title Ballotra
 /// @notice Post-quantum, trust-minimized election registry and lifecycle contract on QoreChain EVM.
-/// @dev Phase 1 foundation: election metadata, multi-contest ballot options, schedule, organiser,
-///      relayer support, and lifecycle status transitions with public audit events.
+/// @dev Phase 1: election metadata, multi-contest ballot options, schedule, relayer support,
+///      and k-of-n registrar voter-roll Merkle root locking with public audit events.
 contract Ballotra {
     uint256 public constant MAX_TITLE_BYTES = 160;
     uint256 public constant MAX_CONTESTS = 32;
     uint256 public constant MAX_OPTIONS_PER_CONTEST = 64;
+    uint256 public constant MAX_REGISTRARS = 16;
+
+    address public constant PQC_VERIFY_PRECOMPILE = 0x0000000000000000000000000000000000000a01;
+
+    bytes32 private constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 private constant EIP712_NAME_HASH = keccak256("Ballotra");
+    bytes32 private constant EIP712_VERSION_HASH = keccak256("1");
+    bytes32 public constant ROLL_APPROVAL_TYPEHASH =
+        keccak256("RollApproval(bytes32 electionId,bytes32 rollRoot,uint32 eligibleCount,uint32 proposalNonce)");
+
+    uint256 private constant SECP256K1_HALF_N =
+        0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
     address public owner;
     uint256 public electionNonce;
@@ -38,6 +67,12 @@ contract Ballotra {
     mapping(address => bool) public isRelayer;
     mapping(bytes32 => Election) private _elections;
     bytes32[] private _electionIds;
+
+    mapping(bytes32 => RollStatus) private _rolls;
+    mapping(bytes32 => Registrar[]) private _registrars;
+    mapping(bytes32 => mapping(address => bool)) private _isRegistrar;
+    mapping(bytes32 => mapping(address => bytes32)) private _registrarPqcKeyHash;
+    mapping(bytes32 => mapping(uint32 => mapping(address => bool))) private _hasApprovedRoll;
 
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event RelayerUpdated(address indexed relayer, bool allowed);
@@ -64,6 +99,33 @@ contract Ballotra {
         ElectionStatus newStatus,
         address indexed actor,
         string reason
+    );
+    event RegistrarsUpdated(
+        bytes32 indexed electionId,
+        uint256 registrarCount,
+        uint8 threshold,
+        address indexed submittedBy
+    );
+    event RollProposed(
+        bytes32 indexed electionId,
+        uint32 indexed proposalNonce,
+        bytes32 rollRoot,
+        uint32 eligibleCount,
+        address indexed submittedBy
+    );
+    event RollApproved(
+        bytes32 indexed electionId,
+        uint32 indexed proposalNonce,
+        address indexed registrar,
+        uint8 approvalCount,
+        uint8 threshold,
+        address submittedBy
+    );
+    event RollLocked(
+        bytes32 indexed electionId,
+        bytes32 indexed rollRoot,
+        uint32 eligibleCount,
+        uint8 approvalCount
     );
 
     modifier onlyOwner() {
@@ -170,20 +232,141 @@ contract Ballotra {
         );
     }
 
-    /// @notice Transitions an election to `Open` so voting can proceed during [openTime, closeTime).
-    /// @dev Currently allows `Draft` or `RollLocked`; will require `RollLocked` once roll locking lands.
+    /// @notice Configures the `n` independent registrars and `k` approval threshold while `Draft`.
+    /// @dev Changing registrars resets any active un-locked roll proposal and invalidates prior approvals.
+    function setRegistrars(bytes32 electionId, Registrar[] calldata registrars, uint8 threshold)
+        external
+        onlyOrganiserOrRelayer(electionId)
+    {
+        Election storage e = _elections[electionId];
+        if (e.status != ElectionStatus.Draft) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Draft);
+        }
+        RollStatus storage r = _rolls[electionId];
+        if (r.locked) revert RollAlreadyLocked(electionId);
+        if (registrars.length == 0 || registrars.length > MAX_REGISTRARS) revert InvalidRegistrarCount();
+        if (threshold == 0 || threshold > registrars.length) {
+            revert InvalidRegistrarThreshold(threshold, registrars.length);
+        }
+
+        Registrar[] storage existing = _registrars[electionId];
+        for (uint256 i = 0; i < existing.length; i++) {
+            address oldAddr = existing[i].addr;
+            _isRegistrar[electionId][oldAddr] = false;
+            _registrarPqcKeyHash[electionId][oldAddr] = bytes32(0);
+        }
+        delete _registrars[electionId];
+
+        for (uint256 i = 0; i < registrars.length; i++) {
+            address regAddr = registrars[i].addr;
+            if (regAddr == address(0)) revert InvalidAddress();
+            if (regAddr == e.organiser) revert OrganiserCannotBeRegistrar(e.organiser);
+            if (_isRegistrar[electionId][regAddr]) revert DuplicateRegistrar(regAddr);
+
+            _isRegistrar[electionId][regAddr] = true;
+            _registrarPqcKeyHash[electionId][regAddr] = registrars[i].pqcKeyHash;
+            _registrars[electionId].push(registrars[i]);
+        }
+
+        r.registrarCount = uint8(registrars.length);
+        r.threshold = threshold;
+        r.proposalNonce += 1;
+        r.rollRoot = bytes32(0);
+        r.eligibleCount = 0;
+        r.approvalCount = 0;
+
+        emit RegistrarsUpdated(electionId, registrars.length, threshold, msg.sender);
+    }
+
+    /// @notice Proposes a voter roll Merkle root and eligible headcount for registrar approval.
+    /// @dev Re-proposing before lock increments `proposalNonce` and clears prior approvals.
+    function proposeRoll(bytes32 electionId, bytes32 rollRoot, uint32 eligibleCount)
+        external
+        onlyOrganiserOrRelayer(electionId)
+    {
+        Election storage e = _elections[electionId];
+        if (e.status != ElectionStatus.Draft) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Draft);
+        }
+        RollStatus storage r = _rolls[electionId];
+        if (r.locked) revert RollAlreadyLocked(electionId);
+        if (r.registrarCount == 0) revert RegistrarsNotConfigured(electionId);
+        if (rollRoot == bytes32(0)) revert InvalidRollRoot();
+        if (eligibleCount == 0) revert InvalidEligibleCount();
+
+        r.proposalNonce += 1;
+        r.rollRoot = rollRoot;
+        r.eligibleCount = eligibleCount;
+        r.approvalCount = 0;
+
+        emit RollProposed(electionId, r.proposalNonce, rollRoot, eligibleCount, msg.sender);
+    }
+
+    /// @notice Direct approval by a configured registrar (`msg.sender`).
+    function approveRoll(bytes32 electionId, bytes32 rollRoot, uint32 eligibleCount) external {
+        RollStatus storage r = _validateApprovalTarget(electionId, rollRoot, eligibleCount, msg.sender);
+        _recordRollApproval(electionId, r, msg.sender);
+    }
+
+    /// @notice Relayer-submitted approval authenticated by a registrar's EIP-712 ECDSA signature.
+    function approveRollWithSig(
+        bytes32 electionId,
+        bytes32 rollRoot,
+        uint32 eligibleCount,
+        address registrar,
+        bytes calldata signature
+    ) external {
+        RollStatus storage r = _validateApprovalTarget(electionId, rollRoot, eligibleCount, registrar);
+
+        bytes32 structHash = keccak256(
+            abi.encode(ROLL_APPROVAL_TYPEHASH, electionId, rollRoot, eligibleCount, r.proposalNonce)
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+
+        if (_recoverSigner(digest, signature) != registrar) revert InvalidApprovalSignature();
+        _recordRollApproval(electionId, r, registrar);
+    }
+
+    /// @notice Relayer-submitted approval authenticated by a registrar's ML-DSA-87 signature via `pqcVerify`.
+    function approveRollWithPqc(
+        bytes32 electionId,
+        bytes32 rollRoot,
+        uint32 eligibleCount,
+        address registrar,
+        bytes calldata pubkey,
+        bytes calldata signature
+    ) external {
+        RollStatus storage r = _validateApprovalTarget(electionId, rollRoot, eligibleCount, registrar);
+        bytes32 expectedHash = _registrarPqcKeyHash[electionId][registrar];
+        if (expectedHash == bytes32(0)) revert PqcKeyNotConfigured(registrar);
+        if (keccak256(pubkey) != expectedHash) revert InvalidApprovalSignature();
+
+        bytes memory message = abi.encodePacked(
+            "BALLOTRA_ROLL_V1",
+            block.chainid,
+            address(this),
+            electionId,
+            rollRoot,
+            eligibleCount,
+            r.proposalNonce
+        );
+        if (!_verifyPqc(pubkey, signature, message)) revert InvalidApprovalSignature();
+
+        _recordRollApproval(electionId, r, registrar);
+    }
+
+    /// @notice Opens an election whose roll has been locked (`RollLocked` -> `Open`).
     function openElection(bytes32 electionId) external onlyOrganiserOrRelayer(electionId) {
         Election storage e = _elections[electionId];
-        if (e.status != ElectionStatus.Draft && e.status != ElectionStatus.RollLocked) {
+        if (e.status != ElectionStatus.RollLocked) {
             revert InvalidElectionStatus(electionId, e.status, ElectionStatus.RollLocked);
         }
         if (block.timestamp >= e.closeTime) {
             revert VotingWindowEnded(electionId, e.closeTime, uint64(block.timestamp));
         }
 
-        ElectionStatus prev = e.status;
         e.status = ElectionStatus.Open;
-        emit ElectionStatusChanged(electionId, prev, ElectionStatus.Open, msg.sender, "");
+        emit ElectionStatusChanged(electionId, ElectionStatus.RollLocked, ElectionStatus.Open, msg.sender, "");
     }
 
     /// @notice Marks an expired `Open` election as `Closed` once `block.timestamp >= closeTime`.
@@ -216,6 +399,11 @@ contract Ballotra {
         emit ElectionStatusChanged(electionId, prev, ElectionStatus.Cancelled, msg.sender, reason);
     }
 
+    /// @notice Returns the EIP-712 domain separator bound to the current chain ID and contract address.
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(EIP712_DOMAIN_TYPEHASH, EIP712_NAME_HASH, EIP712_VERSION_HASH, block.chainid, address(this)));
+    }
+
     /// @notice Returns lightweight election metadata plus time-aware `effectiveStatus`.
     function getElection(bytes32 electionId) external view returns (ElectionSummary memory summary) {
         Election storage e = _requireElection(electionId);
@@ -240,6 +428,30 @@ contract Ballotra {
         for (uint256 i = 0; i < len; i++) {
             contests[i] = e.contests[i];
         }
+    }
+
+    /// @notice Returns the voter roll status and public counters for an election.
+    function getRollStatus(bytes32 electionId) external view returns (RollStatus memory) {
+        _requireElection(electionId);
+        return _rolls[electionId];
+    }
+
+    /// @notice Returns all configured registrars for an election.
+    function getRegistrars(bytes32 electionId) external view returns (Registrar[] memory list) {
+        _requireElection(electionId);
+        Registrar[] storage stored = _registrars[electionId];
+        list = new Registrar[](stored.length);
+        for (uint256 i = 0; i < stored.length; i++) {
+            list[i] = stored[i];
+        }
+    }
+
+    /// @notice Returns whether `registrar` has approved the active roll proposal.
+    function hasRegistrarApproved(bytes32 electionId, address registrar) external view returns (bool) {
+        _requireElection(electionId);
+        uint32 nonce = _rolls[electionId].proposalNonce;
+        if (nonce == 0) return false;
+        return _hasApprovedRoll[electionId][nonce][registrar];
     }
 
     /// @notice Returns true only when the election is `Open` and current time is in [openTime, closeTime).
@@ -315,5 +527,76 @@ contract Ballotra {
                 dst.options.push(contests[i].options[j]);
             }
         }
+    }
+
+    function _validateApprovalTarget(
+        bytes32 electionId,
+        bytes32 rollRoot,
+        uint32 eligibleCount,
+        address registrar
+    ) internal view returns (RollStatus storage r) {
+        Election storage e = _requireElection(electionId);
+        if (e.status != ElectionStatus.Draft) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Draft);
+        }
+        r = _rolls[electionId];
+        if (r.locked) revert RollAlreadyLocked(electionId);
+        if (r.rollRoot == bytes32(0)) revert RollNotProposed(electionId);
+        if (r.rollRoot != rollRoot || r.eligibleCount != eligibleCount) {
+            revert RollProposalMismatch(r.rollRoot, r.eligibleCount);
+        }
+        if (!_isRegistrar[electionId][registrar]) revert NotRegistrar(registrar);
+        if (_hasApprovedRoll[electionId][r.proposalNonce][registrar]) {
+            revert AlreadyApprovedRoll(electionId, registrar);
+        }
+    }
+
+    function _recordRollApproval(bytes32 electionId, RollStatus storage r, address registrar) internal {
+        _hasApprovedRoll[electionId][r.proposalNonce][registrar] = true;
+        r.approvalCount += 1;
+
+        emit RollApproved(electionId, r.proposalNonce, registrar, r.approvalCount, r.threshold, msg.sender);
+
+        if (r.approvalCount >= r.threshold) {
+            r.locked = true;
+            _elections[electionId].status = ElectionStatus.RollLocked;
+            emit RollLocked(electionId, r.rollRoot, r.eligibleCount, r.approvalCount);
+            emit ElectionStatusChanged(
+                electionId,
+                ElectionStatus.Draft,
+                ElectionStatus.RollLocked,
+                msg.sender,
+                "Roll approved"
+            );
+        }
+    }
+
+    function _recoverSigner(bytes32 digest, bytes calldata signature) internal pure returns (address signer) {
+        if (signature.length != 65) revert InvalidApprovalSignature();
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := calldataload(signature.offset)
+            s := calldataload(add(signature.offset, 32))
+            v := byte(0, calldataload(add(signature.offset, 64)))
+        }
+        if (uint256(s) > SECP256K1_HALF_N || (v != 27 && v != 28)) {
+            revert InvalidApprovalSignature();
+        }
+        signer = ecrecover(digest, v, r, s);
+        if (signer == address(0)) revert InvalidApprovalSignature();
+    }
+
+    function _verifyPqc(
+        bytes calldata pubkey,
+        bytes calldata signature,
+        bytes memory message
+    ) internal view returns (bool) {
+        (bool ok, bytes memory ret) = PQC_VERIFY_PRECOMPILE.staticcall(
+            abi.encodeWithSignature("pqcVerify(bytes,bytes,bytes)", pubkey, signature, message)
+        );
+        if (!ok || ret.length != 32) return false;
+        return abi.decode(ret, (bool));
     }
 }

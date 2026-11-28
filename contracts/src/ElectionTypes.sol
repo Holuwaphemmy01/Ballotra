@@ -3,8 +3,8 @@ pragma solidity 0.8.28;
 
 /// @notice Lifecycle state of a Ballotra election.
 enum ElectionStatus {
-    Draft,       // 0: Created; title, contests, and schedule can still be edited
-    RollLocked,  // 1: Voter roll Merkle root and trustees locked; waiting to open
+    Draft,       // 0: Created; title, contests, schedule, and roll can still be edited
+    RollLocked,  // 1: Voter roll Merkle root approved by k-of-n registrars; waiting to open
     Open,        // 2: Voting active within [openTime, closeTime)
     Closed,      // 3: Voting window ended; awaiting trustee unlock
     Tallied,     // 4: Decrypted keys / final tally published for public recount
@@ -25,6 +25,25 @@ struct ElectionConfig {
     uint64 closeTime;
     address organiser;
     Contest[] contests;
+}
+
+/// @notice Independent registrar authorized to attest to the voter roll root.
+struct Registrar {
+    address addr;        // EVM address for direct calls or EIP-712 signature recovery
+    bytes32 pqcKeyHash;  // Optional keccak256(ML-DSA-87 pubkey) for PQ approvals
+}
+
+/// @notice Voter roll governance state and public election counters.
+struct RollStatus {
+    bytes32 rollRoot;
+    uint32 eligibleCount;
+    uint32 passesIssued;
+    uint32 ballotsCast;
+    uint32 proposalNonce;
+    uint8 threshold;
+    uint8 registrarCount;
+    uint8 approvalCount;
+    bool locked;
 }
 
 /// @notice On-chain election record.
@@ -67,3 +86,18 @@ error InvalidOptionText(uint256 contestIndex, uint256 optionIndex);
 error InvalidMaxChoices(uint256 contestIndex, uint8 maxChoices, uint256 optionCount);
 error VotingWindowStillOpen(bytes32 electionId, uint64 closeTime, uint64 currentTime);
 error VotingWindowEnded(bytes32 electionId, uint64 closeTime, uint64 currentTime);
+
+error InvalidRegistrarCount();
+error InvalidRegistrarThreshold(uint8 threshold, uint256 count);
+error DuplicateRegistrar(address registrar);
+error OrganiserCannotBeRegistrar(address organiser);
+error RegistrarsNotConfigured(bytes32 electionId);
+error RollNotProposed(bytes32 electionId);
+error RollAlreadyLocked(bytes32 electionId);
+error InvalidRollRoot();
+error InvalidEligibleCount();
+error RollProposalMismatch(bytes32 expectedRoot, uint32 expectedCount);
+error NotRegistrar(address account);
+error AlreadyApprovedRoll(bytes32 electionId, address registrar);
+error InvalidApprovalSignature();
+error PqcKeyNotConfigured(address registrar);
