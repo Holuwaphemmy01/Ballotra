@@ -83,6 +83,9 @@ contract PublicCountersTest is Test {
         ballotra.setRegistrars(id, regs, 1);
 
         vm.prank(organiser);
+        ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
+
+        vm.prank(organiser);
         ballotra.proposeRoll(id, ROLL_ROOT, eligibleCount);
 
         vm.prank(registrar);

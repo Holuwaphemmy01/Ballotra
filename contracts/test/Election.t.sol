@@ -265,6 +265,9 @@ contract ElectionTest is Test {
         ballotra.setRegistrars(id, regs, 1);
 
         vm.prank(organiser);
+        ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
+
+        vm.prank(organiser);
         ballotra.proposeRoll(id, root, 100);
 
         vm.prank(registrar);

@@ -81,6 +81,13 @@ struct PublicCounters {
     uint32 uncastPasses;
 }
 
+/// @notice 2-of-3 ML-DSA-87 issuer signatures authorizing one anonymous `passId`.
+struct PassProof {
+    uint8[2] signerIndices;  // Two distinct issuer indices in {0, 1, 2}
+    bytes[2] pubkeys;        // Corresponding 2592-byte ML-DSA-87 public keys
+    bytes[2] signatures;     // Corresponding 4627-byte ML-DSA-87 signatures
+}
+
 error Unauthorized();
 error InvalidAddress();
 error ElectionNotFound(bytes32 electionId);
@@ -115,3 +122,14 @@ error InvalidPassDelta();
 error PassesExceedEligible(bytes32 electionId, uint64 requestedTotal, uint32 eligibleCount);
 error BallotsExceedPasses(bytes32 electionId, uint32 ballotsCast, uint32 passesIssued);
 error VotingWindowNotStarted(bytes32 electionId, uint64 openTime, uint64 currentTime);
+
+error IssuersNotConfigured(bytes32 electionId);
+error InvalidIssuerKeyHash();
+error DuplicateIssuerKey(bytes32 keyHash);
+error InvalidIssuerIndex(uint8 index);
+error DuplicateIssuerSigner(uint8 index);
+error InvalidIssuerKeyLength(uint256 length);
+error InvalidPassSignatureLength(uint256 length);
+error InvalidPassId();
+error PassAlreadyUsed(bytes32 electionId, bytes32 passId);
+error InvalidPassSignature(uint8 signerIndex);

@@ -271,7 +271,9 @@ contract RollApprovalTest is Test {
         assertEq(rs.ballotsCast, 0);
         assertEq(uint8(ballotra.getElection(id).status), uint8(ElectionStatus.RollLocked));
 
-        // Now openElection succeeds
+        // Configure issuers and openElection succeeds
+        vm.prank(organiser);
+        ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
         vm.prank(organiser);
         ballotra.openElection(id);
         assertEq(uint8(ballotra.getElection(id).status), uint8(ElectionStatus.Open));

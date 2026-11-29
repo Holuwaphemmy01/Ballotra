@@ -7,6 +7,7 @@ import {
     ElectionConfig,
     ElectionStatus,
     ElectionSummary,
+    PassProof,
     PublicCounters,
     Registrar,
     RollStatus,
@@ -41,7 +42,17 @@ import {
     InvalidPassDelta,
     PassesExceedEligible,
     BallotsExceedPasses,
-    VotingWindowNotStarted
+    VotingWindowNotStarted,
+    IssuersNotConfigured,
+    InvalidIssuerKeyHash,
+    DuplicateIssuerKey,
+    InvalidIssuerIndex,
+    DuplicateIssuerSigner,
+    InvalidIssuerKeyLength,
+    InvalidPassSignatureLength,
+    InvalidPassId,
+    PassAlreadyUsed,
+    InvalidPassSignature
 } from "./ElectionTypes.sol";
 
 /// @title Ballotra
@@ -53,7 +64,10 @@ contract Ballotra {
     uint256 public constant MAX_CONTESTS = 32;
     uint256 public constant MAX_OPTIONS_PER_CONTEST = 64;
     uint256 public constant MAX_REGISTRARS = 16;
+    uint256 public constant ML_DSA_87_PUBKEY_BYTES = 2592;
+    uint256 public constant ML_DSA_87_SIG_BYTES = 4627;
 
+    bytes16 public constant PASS_DOMAIN = "BALLOTRA_PASS_V1";
     address public constant PQC_VERIFY_PRECOMPILE = 0x0000000000000000000000000000000000000a01;
 
     bytes32 private constant EIP712_DOMAIN_TYPEHASH =
@@ -78,6 +92,10 @@ contract Ballotra {
     mapping(bytes32 => mapping(address => bool)) private _isRegistrar;
     mapping(bytes32 => mapping(address => bytes32)) private _registrarPqcKeyHash;
     mapping(bytes32 => mapping(uint32 => mapping(address => bool))) private _hasApprovedRoll;
+
+    mapping(bytes32 => bytes32[3]) private _issuerKeyHashes;
+    mapping(bytes32 => bool) public issuersConfigured;
+    mapping(bytes32 => mapping(bytes32 => bool)) private _usedPasses;
 
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event RelayerUpdated(address indexed relayer, bool allowed);
@@ -138,6 +156,16 @@ contract Ballotra {
         uint32 passesIssued,
         uint32 eligibleCount,
         address indexed actor
+    );
+    event IssuersConfigured(
+        bytes32 indexed electionId,
+        bytes32[3] issuerKeyHashes,
+        address indexed actor
+    );
+    event PassConsumed(
+        bytes32 indexed electionId,
+        bytes32 indexed passId,
+        uint8[2] signerIndices
     );
 
     modifier onlyOwner() {
@@ -401,12 +429,35 @@ contract Ballotra {
         emit PassesIssuedRecorded(electionId, delta, r.passesIssued, r.eligibleCount, msg.sender);
     }
 
+    /// @notice Configures the 3 distinct ML-DSA-87 pass-issuer key commitments before voting opens.
+    /// @dev Frozen permanently once `Open` (and disallowed once `Cancelled` or later).
+    function setIssuers(bytes32 electionId, bytes32[3] calldata keyHashes)
+        external
+        onlyOrganiserOrRelayer(electionId)
+    {
+        Election storage e = _elections[electionId];
+        if (e.status != ElectionStatus.Draft && e.status != ElectionStatus.RollLocked) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Draft);
+        }
+        if (keyHashes[0] == bytes32(0) || keyHashes[1] == bytes32(0) || keyHashes[2] == bytes32(0)) {
+            revert InvalidIssuerKeyHash();
+        }
+        if (keyHashes[0] == keyHashes[1]) revert DuplicateIssuerKey(keyHashes[0]);
+        if (keyHashes[0] == keyHashes[2]) revert DuplicateIssuerKey(keyHashes[0]);
+        if (keyHashes[1] == keyHashes[2]) revert DuplicateIssuerKey(keyHashes[1]);
+
+        _issuerKeyHashes[electionId] = keyHashes;
+        issuersConfigured[electionId] = true;
+        emit IssuersConfigured(electionId, keyHashes, msg.sender);
+    }
+
     /// @notice Opens an election whose roll has been locked (`RollLocked` -> `Open`).
     function openElection(bytes32 electionId) external onlyOrganiserOrRelayer(electionId) {
         Election storage e = _elections[electionId];
         if (e.status != ElectionStatus.RollLocked) {
             revert InvalidElectionStatus(electionId, e.status, ElectionStatus.RollLocked);
         }
+        if (!issuersConfigured[electionId]) revert IssuersNotConfigured(electionId);
         if (block.timestamp >= e.closeTime) {
             revert VotingWindowEnded(electionId, e.closeTime, uint64(block.timestamp));
         }
@@ -519,6 +570,33 @@ contract Ballotra {
         return e.status == ElectionStatus.Open
             && block.timestamp >= e.openTime
             && block.timestamp < e.closeTime;
+    }
+
+    /// @notice Returns the canonical 132-byte pass message signed by the 2-of-3 ML-DSA-87 issuers.
+    function passMessage(bytes32 electionId, bytes32 passId) public view returns (bytes memory) {
+        return abi.encodePacked(PASS_DOMAIN, block.chainid, address(this), electionId, passId);
+    }
+
+    /// @notice Dry-run verification of a 2-of-3 ML-DSA-87 voting pass via `pqcVerify`.
+    function verifyPass(
+        bytes32 electionId,
+        bytes32 passId,
+        PassProof calldata proof
+    ) external view returns (bool) {
+        _requireElection(electionId);
+        return _validatePassCore(electionId, passId, proof, false);
+    }
+
+    /// @notice Returns whether `passId` has already been spent on-chain for `electionId`.
+    function isPassUsed(bytes32 electionId, bytes32 passId) external view returns (bool) {
+        _requireElection(electionId);
+        return _usedPasses[electionId][passId];
+    }
+
+    /// @notice Returns the 3 configured issuer ML-DSA-87 public key hashes for `electionId`.
+    function getIssuers(bytes32 electionId) external view returns (bytes32[3] memory) {
+        _requireElection(electionId);
+        return _issuerKeyHashes[electionId];
     }
 
     /// @notice Total number of created elections.
@@ -681,5 +759,75 @@ contract Ballotra {
             newBallotsCast = r.ballotsCast + 1;
         }
         r.ballotsCast = newBallotsCast;
+    }
+
+    /// @dev Verifies 2-of-3 distinct ML-DSA-87 issuer signatures and marks `passId` spent.
+    function _consumePass(
+        bytes32 electionId,
+        bytes32 passId,
+        PassProof calldata proof
+    ) internal {
+        _requireElection(electionId);
+        _validatePassCore(electionId, passId, proof, true);
+        _usedPasses[electionId][passId] = true;
+        emit PassConsumed(electionId, passId, proof.signerIndices);
+    }
+
+    function _validatePassCore(
+        bytes32 electionId,
+        bytes32 passId,
+        PassProof calldata proof,
+        bool revertOnFailure
+    ) internal view returns (bool) {
+        if (passId == bytes32(0)) {
+            if (revertOnFailure) revert InvalidPassId();
+            return false;
+        }
+        if (!issuersConfigured[electionId]) {
+            if (revertOnFailure) revert IssuersNotConfigured(electionId);
+            return false;
+        }
+        if (_usedPasses[electionId][passId]) {
+            if (revertOnFailure) revert PassAlreadyUsed(electionId, passId);
+            return false;
+        }
+
+        uint8 idx0 = proof.signerIndices[0];
+        uint8 idx1 = proof.signerIndices[1];
+        if (idx0 >= 3) {
+            if (revertOnFailure) revert InvalidIssuerIndex(idx0);
+            return false;
+        }
+        if (idx1 >= 3) {
+            if (revertOnFailure) revert InvalidIssuerIndex(idx1);
+            return false;
+        }
+        if (idx0 == idx1) {
+            if (revertOnFailure) revert DuplicateIssuerSigner(idx0);
+            return false;
+        }
+
+        bytes memory message = passMessage(electionId, passId);
+        bytes32[3] storage keyHashes = _issuerKeyHashes[electionId];
+
+        for (uint256 i = 0; i < 2; i++) {
+            uint8 idx = proof.signerIndices[i];
+            bytes calldata pubkey = proof.pubkeys[i];
+            bytes calldata signature = proof.signatures[i];
+
+            if (pubkey.length != ML_DSA_87_PUBKEY_BYTES) {
+                if (revertOnFailure) revert InvalidIssuerKeyLength(pubkey.length);
+                return false;
+            }
+            if (signature.length != ML_DSA_87_SIG_BYTES) {
+                if (revertOnFailure) revert InvalidPassSignatureLength(signature.length);
+                return false;
+            }
+            if (keccak256(pubkey) != keyHashes[idx] || !_verifyPqc(pubkey, signature, message)) {
+                if (revertOnFailure) revert InvalidPassSignature(idx);
+                return false;
+            }
+        }
+        return true;
     }
 }
