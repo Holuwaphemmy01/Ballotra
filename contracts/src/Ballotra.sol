@@ -7,6 +7,7 @@ import {
     ElectionConfig,
     ElectionStatus,
     ElectionSummary,
+    PublicCounters,
     Registrar,
     RollStatus,
     Unauthorized,
@@ -36,7 +37,11 @@ import {
     NotRegistrar,
     AlreadyApprovedRoll,
     InvalidApprovalSignature,
-    PqcKeyNotConfigured
+    PqcKeyNotConfigured,
+    InvalidPassDelta,
+    PassesExceedEligible,
+    BallotsExceedPasses,
+    VotingWindowNotStarted
 } from "./ElectionTypes.sol";
 
 /// @title Ballotra
@@ -127,9 +132,21 @@ contract Ballotra {
         uint32 eligibleCount,
         uint8 approvalCount
     );
+    event PassesIssuedRecorded(
+        bytes32 indexed electionId,
+        uint32 delta,
+        uint32 passesIssued,
+        uint32 eligibleCount,
+        address indexed actor
+    );
 
     modifier onlyOwner() {
         _onlyOwner();
+        _;
+    }
+
+    modifier onlyRelayer() {
+        _onlyRelayer();
         _;
     }
 
@@ -140,6 +157,10 @@ contract Ballotra {
 
     function _onlyOwner() internal view {
         if (msg.sender != owner) revert Unauthorized();
+    }
+
+    function _onlyRelayer() internal view {
+        if (!isRelayer[msg.sender]) revert Unauthorized();
     }
 
     function _onlyOrganiserOrRelayer(bytes32 electionId) internal view {
@@ -355,6 +376,31 @@ contract Ballotra {
         _recordRollApproval(electionId, r, registrar);
     }
 
+    /// @notice Records `delta` newly issued voting passes on-chain without linking pass IDs to members.
+    /// @dev Restricted to authorized relayers; permitted from `RollLocked` through `Open` before `closeTime`.
+    function recordPassesIssued(bytes32 electionId, uint32 delta) external onlyRelayer {
+        if (delta == 0) revert InvalidPassDelta();
+
+        Election storage e = _requireElection(electionId);
+        if (e.status != ElectionStatus.RollLocked && e.status != ElectionStatus.Open) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Open);
+        }
+        if (block.timestamp >= e.closeTime) {
+            revert VotingWindowEnded(electionId, e.closeTime, uint64(block.timestamp));
+        }
+
+        RollStatus storage r = _rolls[electionId];
+        uint64 nextTotal = uint64(r.passesIssued) + uint64(delta);
+        if (nextTotal > r.eligibleCount) {
+            revert PassesExceedEligible(electionId, nextTotal, r.eligibleCount);
+        }
+
+        // Safe cast: nextTotal <= r.eligibleCount <= type(uint32).max
+        // forge-lint: disable-next-line(unsafe-typecast)
+        r.passesIssued = uint32(nextTotal);
+        emit PassesIssuedRecorded(electionId, delta, r.passesIssued, r.eligibleCount, msg.sender);
+    }
+
     /// @notice Opens an election whose roll has been locked (`RollLocked` -> `Open`).
     function openElection(bytes32 electionId) external onlyOrganiserOrRelayer(electionId) {
         Election storage e = _elections[electionId];
@@ -434,6 +480,19 @@ contract Ballotra {
     function getRollStatus(bytes32 electionId) external view returns (RollStatus memory) {
         _requireElection(electionId);
         return _rolls[electionId];
+    }
+
+    /// @notice Returns public participation counters (`ballotsCast <= passesIssued <= eligible`).
+    function getPublicCounters(bytes32 electionId) external view returns (PublicCounters memory counters) {
+        _requireElection(electionId);
+        RollStatus storage r = _rolls[electionId];
+        counters = PublicCounters({
+            eligible: r.eligibleCount,
+            passesIssued: r.passesIssued,
+            ballotsCast: r.ballotsCast,
+            unissuedEligible: r.eligibleCount - r.passesIssued,
+            uncastPasses: r.passesIssued - r.ballotsCast
+        });
     }
 
     /// @notice Returns all configured registrars for an election.
@@ -598,5 +657,29 @@ contract Ballotra {
         );
         if (!ok || ret.length != 32) return false;
         return abi.decode(ret, (bool));
+    }
+
+    /// @dev Enforces live voting window and `ballotsCast + 1 <= passesIssued <= eligibleCount`.
+    function _incrementBallotsCast(bytes32 electionId) internal returns (uint32 newBallotsCast) {
+        Election storage e = _requireElection(electionId);
+        if (e.status != ElectionStatus.Open) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Open);
+        }
+        if (block.timestamp < e.openTime) {
+            revert VotingWindowNotStarted(electionId, e.openTime, uint64(block.timestamp));
+        }
+        if (block.timestamp >= e.closeTime) {
+            revert VotingWindowEnded(electionId, e.closeTime, uint64(block.timestamp));
+        }
+
+        RollStatus storage r = _rolls[electionId];
+        if (r.ballotsCast >= r.passesIssued) {
+            revert BallotsExceedPasses(electionId, r.ballotsCast, r.passesIssued);
+        }
+
+        unchecked {
+            newBallotsCast = r.ballotsCast + 1;
+        }
+        r.ballotsCast = newBallotsCast;
     }
 }

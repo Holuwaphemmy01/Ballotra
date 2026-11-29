@@ -72,6 +72,15 @@ struct ElectionSummary {
     string title;
 }
 
+/// @notice Publicly auditable voter participation counters for an election.
+struct PublicCounters {
+    uint32 eligible;
+    uint32 passesIssued;
+    uint32 ballotsCast;
+    uint32 unissuedEligible;
+    uint32 uncastPasses;
+}
+
 error Unauthorized();
 error InvalidAddress();
 error ElectionNotFound(bytes32 electionId);
@@ -101,3 +110,8 @@ error NotRegistrar(address account);
 error AlreadyApprovedRoll(bytes32 electionId, address registrar);
 error InvalidApprovalSignature();
 error PqcKeyNotConfigured(address registrar);
+
+error InvalidPassDelta();
+error PassesExceedEligible(bytes32 electionId, uint64 requestedTotal, uint32 eligibleCount);
+error BallotsExceedPasses(bytes32 electionId, uint32 ballotsCast, uint32 passesIssued);
+error VotingWindowNotStarted(bytes32 electionId, uint64 openTime, uint64 currentTime);
