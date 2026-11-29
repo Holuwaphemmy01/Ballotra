@@ -88,6 +88,19 @@ struct PassProof {
     bytes[2] signatures;     // Corresponding 4627-byte ML-DSA-87 signatures
 }
 
+/// @notice Encrypted ballot payload generated in the voter's browser.
+struct BallotPayload {
+    bytes iv;                 // 12-byte AES-256-GCM nonce
+    bytes ciphertext;         // AES-256-GCM encrypted choices + 16-byte auth tag
+    bytes[3] sealedShares;    // 2-of-3 Shamir shares sealed with ML-KEM-1024 (qoreseal)
+}
+
+/// @notice On-chain receipt commitment confirming a ballot was counted.
+struct BallotReceipt {
+    uint32 ballotIndex;       // 1-based sequence number in the election
+    bytes32 payloadHash;      // keccak256(abi.encode(iv, ciphertext, sealedShares))
+}
+
 error Unauthorized();
 error InvalidAddress();
 error ElectionNotFound(bytes32 electionId);
@@ -133,3 +146,8 @@ error InvalidPassSignatureLength(uint256 length);
 error InvalidPassId();
 error PassAlreadyUsed(bytes32 electionId, bytes32 passId);
 error InvalidPassSignature(uint8 signerIndex);
+
+error InvalidBallotIvLength(uint256 length);
+error InvalidCiphertextLength(uint256 length);
+error InvalidSealedShareLength(uint8 trusteeIndex, uint256 length);
+error ReceiptNotFound(bytes32 electionId, bytes32 receiptCode);

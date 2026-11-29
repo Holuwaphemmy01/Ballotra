@@ -2,6 +2,8 @@
 pragma solidity 0.8.28;
 
 import {
+    BallotPayload,
+    BallotReceipt,
     Contest,
     Election,
     ElectionConfig,
@@ -52,7 +54,11 @@ import {
     InvalidPassSignatureLength,
     InvalidPassId,
     PassAlreadyUsed,
-    InvalidPassSignature
+    InvalidPassSignature,
+    InvalidBallotIvLength,
+    InvalidCiphertextLength,
+    InvalidSealedShareLength,
+    ReceiptNotFound
 } from "./ElectionTypes.sol";
 
 /// @title Ballotra
@@ -66,8 +72,14 @@ contract Ballotra {
     uint256 public constant MAX_REGISTRARS = 16;
     uint256 public constant ML_DSA_87_PUBKEY_BYTES = 2592;
     uint256 public constant ML_DSA_87_SIG_BYTES = 4627;
+    uint256 public constant BALLOT_IV_BYTES = 12;
+    uint256 public constant MIN_CIPHERTEXT_BYTES = 17;
+    uint256 public constant MAX_CIPHERTEXT_BYTES = 4096;
+    uint256 public constant MIN_SEALED_SHARE_BYTES = 1600;
+    uint256 public constant MAX_SEALED_SHARE_BYTES = 2048;
 
     bytes16 public constant PASS_DOMAIN = "BALLOTRA_PASS_V1";
+    bytes19 public constant RECEIPT_DOMAIN = "BALLOTRA_RECEIPT_V1";
     address public constant PQC_VERIFY_PRECOMPILE = 0x0000000000000000000000000000000000000a01;
 
     bytes32 private constant EIP712_DOMAIN_TYPEHASH =
@@ -96,6 +108,7 @@ contract Ballotra {
     mapping(bytes32 => bytes32[3]) private _issuerKeyHashes;
     mapping(bytes32 => bool) public issuersConfigured;
     mapping(bytes32 => mapping(bytes32 => bool)) private _usedPasses;
+    mapping(bytes32 => mapping(bytes32 => BallotReceipt)) private _receipts;
 
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event RelayerUpdated(address indexed relayer, bool allowed);
@@ -166,6 +179,16 @@ contract Ballotra {
         bytes32 indexed electionId,
         bytes32 indexed passId,
         uint8[2] signerIndices
+    );
+    event BallotCast(
+        bytes32 indexed electionId,
+        uint32 indexed ballotIndex,
+        bytes32 indexed receiptCode,
+        bytes32 passId,
+        bytes32 payloadHash,
+        bytes iv,
+        bytes ciphertext,
+        bytes[3] sealedShares
     );
 
     modifier onlyOwner() {
@@ -466,6 +489,50 @@ contract Ballotra {
         emit ElectionStatusChanged(electionId, ElectionStatus.RollLocked, ElectionStatus.Open, msg.sender, "");
     }
 
+    /// @notice Casts an encrypted ballot using a single-use 2-of-3 ML-DSA-87 pass.
+    /// @dev Verifies live voting window & pass cap, consumes `passId` once, stores a compact
+    ///      `BallotReceipt` commitment, emits the full ciphertext + 3 sealed shares in `BallotCast`,
+    ///      and returns `(receiptCode, ballotIndex)`.
+    function castBallot(
+        bytes32 electionId,
+        bytes32 passId,
+        PassProof calldata proof,
+        BallotPayload calldata ballot
+    ) external returns (bytes32 receiptCode, uint32 ballotIndex) {
+        ballotIndex = _incrementBallotsCast(electionId);
+        _consumePass(electionId, passId, proof);
+        _validateBallotPayload(ballot);
+
+        bytes32 payloadHash = keccak256(
+            abi.encode(
+                ballot.iv,
+                ballot.ciphertext,
+                ballot.sealedShares[0],
+                ballot.sealedShares[1],
+                ballot.sealedShares[2]
+            )
+        );
+        receiptCode = keccak256(
+            abi.encodePacked(RECEIPT_DOMAIN, block.chainid, address(this), electionId, passId, payloadHash, ballotIndex)
+        );
+
+        _receipts[electionId][receiptCode] = BallotReceipt({
+            ballotIndex: ballotIndex,
+            payloadHash: payloadHash
+        });
+
+        emit BallotCast(
+            electionId,
+            ballotIndex,
+            receiptCode,
+            passId,
+            payloadHash,
+            ballot.iv,
+            ballot.ciphertext,
+            ballot.sealedShares
+        );
+    }
+
     /// @notice Marks an expired `Open` election as `Closed` once `block.timestamp >= closeTime`.
     /// @dev Permissionless after `closeTime` so an unresponsive organiser cannot stall trustee unlock.
     function closeElection(bytes32 electionId) external {
@@ -597,6 +664,23 @@ contract Ballotra {
     function getIssuers(bytes32 electionId) external view returns (bytes32[3] memory) {
         _requireElection(electionId);
         return _issuerKeyHashes[electionId];
+    }
+
+    /// @notice Returns the on-chain receipt commitment for `receiptCode`.
+    function getBallotReceipt(bytes32 electionId, bytes32 receiptCode)
+        external
+        view
+        returns (BallotReceipt memory receipt)
+    {
+        _requireElection(electionId);
+        receipt = _receipts[electionId][receiptCode];
+        if (receipt.ballotIndex == 0) revert ReceiptNotFound(electionId, receiptCode);
+    }
+
+    /// @notice Returns whether `receiptCode` corresponds to a counted ballot in `electionId`.
+    function hasReceipt(bytes32 electionId, bytes32 receiptCode) external view returns (bool) {
+        _requireElection(electionId);
+        return _receipts[electionId][receiptCode].ballotIndex != 0;
     }
 
     /// @notice Total number of created elections.
@@ -829,5 +913,21 @@ contract Ballotra {
             }
         }
         return true;
+    }
+
+    function _validateBallotPayload(BallotPayload calldata ballot) internal pure {
+        if (ballot.iv.length != BALLOT_IV_BYTES) {
+            revert InvalidBallotIvLength(ballot.iv.length);
+        }
+        uint256 ctLen = ballot.ciphertext.length;
+        if (ctLen < MIN_CIPHERTEXT_BYTES || ctLen > MAX_CIPHERTEXT_BYTES) {
+            revert InvalidCiphertextLength(ctLen);
+        }
+        for (uint8 i = 0; i < 3; i++) {
+            uint256 shareLen = ballot.sealedShares[i].length;
+            if (shareLen < MIN_SEALED_SHARE_BYTES || shareLen > MAX_SEALED_SHARE_BYTES) {
+                revert InvalidSealedShareLength(i, shareLen);
+            }
+        }
     }
 }
