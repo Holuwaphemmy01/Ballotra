@@ -9,6 +9,7 @@ import {
     ElectionStatus,
     ElectionSummary,
     Registrar,
+    Trustee,
     Unauthorized,
     InvalidAddress,
     ElectionNotFound,
@@ -267,6 +268,14 @@ contract ElectionTest is Test {
         vm.prank(organiser);
         ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
 
+        Trustee[3] memory trustees = [
+            Trustee({addr: makeAddr("t0"), kemPubkey: new bytes(1568)}),
+            Trustee({addr: makeAddr("t1"), kemPubkey: abi.encodePacked(uint8(1), new bytes(1567))}),
+            Trustee({addr: makeAddr("t2"), kemPubkey: abi.encodePacked(uint8(2), new bytes(1567))})
+        ];
+        vm.prank(organiser);
+        ballotra.setTrustees(id, trustees);
+
         vm.prank(organiser);
         ballotra.proposeRoll(id, root, 100);
 
@@ -350,7 +359,7 @@ contract ElectionTest is Test {
         vm.expectRevert(
             abi.encodeWithSelector(VotingWindowStillOpen.selector, id, closeTime, uint64(block.timestamp))
         );
-        ballotra.closeElection(id);
+        ballotra.close(id);
 
         // At closeTime: voting stops, effectiveStatus is Closed, anyone can close
         vm.warp(closeTime);
@@ -360,7 +369,7 @@ contract ElectionTest is Test {
         assertEq(uint8(beforeClose.effectiveStatus), uint8(ElectionStatus.Closed));
 
         vm.prank(stranger);
-        ballotra.closeElection(id);
+        ballotra.close(id);
 
         ElectionSummary memory afterClose = ballotra.getElection(id);
         assertEq(uint8(afterClose.status), uint8(ElectionStatus.Closed));

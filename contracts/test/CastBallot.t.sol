@@ -12,6 +12,7 @@ import {
     PassProof,
     PublicCounters,
     Registrar,
+    Trustee,
     InvalidElectionStatus,
     VotingWindowNotStarted,
     VotingWindowEnded,
@@ -102,6 +103,11 @@ contract CastBallotTest is Test {
         vm.startPrank(organiser);
         ballotra.setRegistrars(id, regs, 1);
         ballotra.setIssuers(id, issuerHashes);
+        ballotra.setTrustees(id, [
+            Trustee({addr: makeAddr("t0"), kemPubkey: _filledBytes(1568, 0x10)}),
+            Trustee({addr: makeAddr("t1"), kemPubkey: _filledBytes(1568, 0x20)}),
+            Trustee({addr: makeAddr("t2"), kemPubkey: _filledBytes(1568, 0x30)})
+        ]);
         ballotra.proposeRoll(id, ROLL_ROOT, eligible);
         vm.stopPrank();
 
@@ -300,12 +306,12 @@ contract CastBallotTest is Test {
         vm.warp(closeTime);
         vm.prank(relayer);
         vm.expectRevert(
-            abi.encodeWithSelector(VotingWindowEnded.selector, id, closeTime, uint64(block.timestamp))
+            abi.encodeWithSelector(VotingWindowEnded.selector, id, closeTime, closeTime)
         );
         ballotra.castBallot(id, passId, proof, ballot);
 
-        // After closeElection
-        ballotra.closeElection(id);
+        // After close()
+        ballotra.close(id);
         vm.prank(relayer);
         vm.expectRevert(
             abi.encodeWithSelector(InvalidElectionStatus.selector, id, ElectionStatus.Closed, ElectionStatus.Open)

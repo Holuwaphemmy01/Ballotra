@@ -7,12 +7,15 @@ import {
     Contest,
     Election,
     ElectionConfig,
+    ElectionResult,
     ElectionStatus,
     ElectionSummary,
     PassProof,
     PublicCounters,
     Registrar,
     RollStatus,
+    Trustee,
+    TrusteeStatus,
     Unauthorized,
     InvalidAddress,
     ElectionNotFound,
@@ -58,7 +61,21 @@ import {
     InvalidBallotIvLength,
     InvalidCiphertextLength,
     InvalidSealedShareLength,
-    ReceiptNotFound
+    ReceiptNotFound,
+    TrusteesNotConfigured,
+    DuplicateTrustee,
+    DuplicateTrusteeKey,
+    InvalidTrusteePubkeyLength,
+    InvalidTrusteeIndex,
+    InvalidDecryptionKeyLength,
+    TrusteeAlreadyUnlocked,
+    TrusteesNotUnlocked,
+    InvalidTallyContestCount,
+    InvalidTallyOptionCount,
+    TallyExceedsBallotsCast,
+    InvalidBallotsExceedCast,
+    ResultAlreadyPosted,
+    ResultNotPosted
 } from "./ElectionTypes.sol";
 
 /// @title Ballotra
@@ -77,6 +94,11 @@ contract Ballotra {
     uint256 public constant MAX_CIPHERTEXT_BYTES = 4096;
     uint256 public constant MIN_SEALED_SHARE_BYTES = 1600;
     uint256 public constant MAX_SEALED_SHARE_BYTES = 2048;
+    uint256 public constant ML_KEM_1024_PUBKEY_BYTES = 1568;
+    uint256 public constant HYBRID_KEM_PUBKEY_BYTES = 1600;
+    uint256 public constant QORESEAL_SEED_BYTES = 32;
+    uint256 public constant ML_KEM_1024_SK_BYTES = 3168;
+    uint256 public constant HYBRID_KEM_SK_BYTES = 3200;
 
     bytes16 public constant PASS_DOMAIN = "BALLOTRA_PASS_V1";
     bytes19 public constant RECEIPT_DOMAIN = "BALLOTRA_RECEIPT_V1";
@@ -88,6 +110,8 @@ contract Ballotra {
     bytes32 private constant EIP712_VERSION_HASH = keccak256("1");
     bytes32 public constant ROLL_APPROVAL_TYPEHASH =
         keccak256("RollApproval(bytes32 electionId,bytes32 rollRoot,uint32 eligibleCount,uint32 proposalNonce)");
+    bytes32 public constant TRUSTEE_UNLOCK_TYPEHASH =
+        keccak256("TrusteeUnlock(bytes32 electionId,uint8 trusteeIndex,bytes32 keyHash)");
 
     uint256 private constant SECP256K1_HALF_N =
         0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
@@ -109,6 +133,9 @@ contract Ballotra {
     mapping(bytes32 => bool) public issuersConfigured;
     mapping(bytes32 => mapping(bytes32 => bool)) private _usedPasses;
     mapping(bytes32 => mapping(bytes32 => BallotReceipt)) private _receipts;
+    mapping(bytes32 => TrusteeStatus) private _trustees;
+    mapping(bytes32 => ElectionResult) private _results;
+    mapping(bytes32 => mapping(uint256 => uint32[])) private _contestTallies;
 
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event RelayerUpdated(address indexed relayer, bool allowed);
@@ -189,6 +216,26 @@ contract Ballotra {
         bytes iv,
         bytes ciphertext,
         bytes[3] sealedShares
+    );
+    event TrusteesConfigured(
+        bytes32 indexed electionId,
+        address[3] addrs,
+        bytes[3] kemPubkeys,
+        address indexed actor
+    );
+    event TrusteeKeyPublished(
+        bytes32 indexed electionId,
+        uint8 indexed trusteeIndex,
+        address indexed trustee,
+        bytes decryptionKey,
+        uint8 unlockedCount
+    );
+    event ResultPosted(
+        bytes32 indexed electionId,
+        uint32 ballotsCast,
+        uint32 invalidBallots,
+        bytes32 tallyDigest,
+        address indexed actor
     );
 
     modifier onlyOwner() {
@@ -474,13 +521,56 @@ contract Ballotra {
         emit IssuersConfigured(electionId, keyHashes, msg.sender);
     }
 
-    /// @notice Opens an election whose roll has been locked (`RollLocked` -> `Open`).
+    /// @notice Configures the 3 distinct trustees and their per-election ML-KEM-1024 public keys.
+    /// @dev Allowed while `Draft` or `RollLocked`; frozen once voting opens.
+    function setTrustees(bytes32 electionId, Trustee[3] calldata trustees)
+        external
+        onlyOrganiserOrRelayer(electionId)
+    {
+        Election storage e = _elections[electionId];
+        if (e.status != ElectionStatus.Draft && e.status != ElectionStatus.RollLocked) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Draft);
+        }
+
+        address[3] memory addrs;
+        bytes32[3] memory keyHashes;
+        bytes[3] memory pubkeys;
+
+        for (uint256 i = 0; i < 3; i++) {
+            address addr = trustees[i].addr;
+            if (addr == address(0)) revert InvalidAddress();
+            uint256 pkLen = trustees[i].kemPubkey.length;
+            if (pkLen != ML_KEM_1024_PUBKEY_BYTES && pkLen != HYBRID_KEM_PUBKEY_BYTES) {
+                revert InvalidTrusteePubkeyLength(pkLen);
+            }
+            bytes32 h = keccak256(trustees[i].kemPubkey);
+            for (uint256 j = 0; j < i; j++) {
+                if (addrs[j] == addr) revert DuplicateTrustee(addr);
+                if (keyHashes[j] == h) revert DuplicateTrusteeKey(h);
+            }
+            addrs[i] = addr;
+            keyHashes[i] = h;
+            pubkeys[i] = trustees[i].kemPubkey;
+        }
+
+        TrusteeStatus storage ts = _trustees[electionId];
+        ts.configured = true;
+        ts.unlockedCount = 0;
+        ts.addrs = addrs;
+        ts.pubkeyHashes = keyHashes;
+        ts.unlocked = [false, false, false];
+
+        emit TrusteesConfigured(electionId, addrs, pubkeys, msg.sender);
+    }
+
+    /// @notice Opens an election whose roll, issuers, and trustees are locked (`RollLocked` -> `Open`).
     function openElection(bytes32 electionId) external onlyOrganiserOrRelayer(electionId) {
         Election storage e = _elections[electionId];
         if (e.status != ElectionStatus.RollLocked) {
             revert InvalidElectionStatus(electionId, e.status, ElectionStatus.RollLocked);
         }
         if (!issuersConfigured[electionId]) revert IssuersNotConfigured(electionId);
+        if (!_trustees[electionId].configured) revert TrusteesNotConfigured(electionId);
         if (block.timestamp >= e.closeTime) {
             revert VotingWindowEnded(electionId, e.closeTime, uint64(block.timestamp));
         }
@@ -535,7 +625,7 @@ contract Ballotra {
 
     /// @notice Marks an expired `Open` election as `Closed` once `block.timestamp >= closeTime`.
     /// @dev Permissionless after `closeTime` so an unresponsive organiser cannot stall trustee unlock.
-    function closeElection(bytes32 electionId) external {
+    function close(bytes32 electionId) external {
         Election storage e = _requireElection(electionId);
         if (e.status != ElectionStatus.Open) {
             revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Open);
@@ -546,6 +636,99 @@ contract Ballotra {
 
         e.status = ElectionStatus.Closed;
         emit ElectionStatusChanged(electionId, ElectionStatus.Open, ElectionStatus.Closed, msg.sender, "");
+    }
+
+    /// @notice Publishes a trustee's per-election decryption key after `closeTime` (direct caller).
+    /// @dev Auto-closes an expired `Open` election so trustees are never blocked if `close()` was not called yet.
+    function publishTrusteeKey(
+        bytes32 electionId,
+        uint8 trusteeIndex,
+        bytes calldata decryptionKey
+    ) external {
+        _ensureClosedAfterCloseTime(electionId);
+        if (trusteeIndex >= 3) revert InvalidTrusteeIndex(trusteeIndex);
+        TrusteeStatus storage ts = _trustees[electionId];
+        if (!ts.configured) revert TrusteesNotConfigured(electionId);
+        if (msg.sender != ts.addrs[trusteeIndex]) revert Unauthorized();
+
+        _recordTrusteeUnlock(electionId, ts, trusteeIndex, decryptionKey);
+    }
+
+    /// @notice Relayer-submitted trustee key unlock authenticated by the trustee's EIP-712 signature.
+    function publishTrusteeKeyWithSig(
+        bytes32 electionId,
+        uint8 trusteeIndex,
+        bytes calldata decryptionKey,
+        bytes calldata signature
+    ) external {
+        _ensureClosedAfterCloseTime(electionId);
+        if (trusteeIndex >= 3) revert InvalidTrusteeIndex(trusteeIndex);
+        TrusteeStatus storage ts = _trustees[electionId];
+        if (!ts.configured) revert TrusteesNotConfigured(electionId);
+
+        bytes32 structHash = keccak256(
+            abi.encode(TRUSTEE_UNLOCK_TYPEHASH, electionId, trusteeIndex, keccak256(decryptionKey))
+        );
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
+        if (_recoverSigner(digest, signature) != ts.addrs[trusteeIndex]) {
+            revert InvalidApprovalSignature();
+        }
+
+        _recordTrusteeUnlock(electionId, ts, trusteeIndex, decryptionKey);
+    }
+
+    /// @notice Finalizes and publishes the official tally after `closeTime` and >= 2 trustee unlocks.
+    /// @dev Transitions `Closed` -> `Tallied` permanently; anyone can independently recount from events.
+    function postResult(
+        bytes32 electionId,
+        uint32[][] calldata optionVotes,
+        uint32 invalidBallots,
+        bytes32 tallyDigest
+    ) external onlyOrganiserOrRelayer(electionId) {
+        Election storage e = _ensureClosedAfterCloseTime(electionId);
+        TrusteeStatus storage ts = _trustees[electionId];
+        if (ts.unlockedCount < 2) revert TrusteesNotUnlocked(electionId, ts.unlockedCount);
+        if (_results[electionId].posted) revert ResultAlreadyPosted(electionId);
+
+        RollStatus storage r = _rolls[electionId];
+        if (invalidBallots > r.ballotsCast) {
+            revert InvalidBallotsExceedCast(invalidBallots, r.ballotsCast);
+        }
+
+        uint256 contestLen = e.contests.length;
+        if (optionVotes.length != contestLen) {
+            revert InvalidTallyContestCount(optionVotes.length, contestLen);
+        }
+
+        for (uint256 i = 0; i < contestLen; i++) {
+            _storeContestTally(
+                electionId,
+                i,
+                optionVotes[i],
+                e.contests[i].options.length,
+                r.ballotsCast,
+                e.contests[i].maxChoices
+            );
+        }
+
+        _results[electionId] = ElectionResult({
+            posted: true,
+            ballotsCast: r.ballotsCast,
+            invalidBallots: invalidBallots,
+            postedAt: uint64(block.timestamp),
+            postedBy: msg.sender,
+            tallyDigest: tallyDigest
+        });
+        e.status = ElectionStatus.Tallied;
+
+        emit ResultPosted(electionId, r.ballotsCast, invalidBallots, tallyDigest, msg.sender);
+        emit ElectionStatusChanged(
+            electionId,
+            ElectionStatus.Closed,
+            ElectionStatus.Tallied,
+            msg.sender,
+            "Result posted"
+        );
     }
 
     /// @notice Cancels an election before voting opens (`Draft` or `RollLocked`).
@@ -681,6 +864,29 @@ contract Ballotra {
     function hasReceipt(bytes32 electionId, bytes32 receiptCode) external view returns (bool) {
         _requireElection(electionId);
         return _receipts[electionId][receiptCode].ballotIndex != 0;
+    }
+
+    /// @notice Returns the 3 configured trustees and their post-close unlock progress.
+    function getTrusteeStatus(bytes32 electionId) external view returns (TrusteeStatus memory) {
+        _requireElection(electionId);
+        return _trustees[electionId];
+    }
+
+    /// @notice Returns the finalized election tally summary once posted.
+    function getResult(bytes32 electionId) external view returns (ElectionResult memory res) {
+        _requireElection(electionId);
+        res = _results[electionId];
+        if (!res.posted) revert ResultNotPosted(electionId);
+    }
+
+    /// @notice Returns per-option vote totals for `contestIndex` once the result is posted.
+    function getContestTally(bytes32 electionId, uint256 contestIndex) external view returns (uint32[] memory) {
+        Election storage e = _requireElection(electionId);
+        if (!_results[electionId].posted) revert ResultNotPosted(electionId);
+        if (contestIndex >= e.contests.length) {
+            revert InvalidTallyContestCount(contestIndex, e.contests.length);
+        }
+        return _contestTallies[electionId][contestIndex];
     }
 
     /// @notice Total number of created elections.
@@ -928,6 +1134,69 @@ contract Ballotra {
             if (shareLen < MIN_SEALED_SHARE_BYTES || shareLen > MAX_SEALED_SHARE_BYTES) {
                 revert InvalidSealedShareLength(i, shareLen);
             }
+        }
+    }
+
+    function _ensureClosedAfterCloseTime(bytes32 electionId) internal returns (Election storage e) {
+        e = _requireElection(electionId);
+        if (e.status == ElectionStatus.Open) {
+            if (block.timestamp < e.closeTime) {
+                revert VotingWindowStillOpen(electionId, e.closeTime, uint64(block.timestamp));
+            }
+            e.status = ElectionStatus.Closed;
+            emit ElectionStatusChanged(electionId, ElectionStatus.Open, ElectionStatus.Closed, msg.sender, "");
+        } else if (e.status != ElectionStatus.Closed) {
+            revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Closed);
+        }
+    }
+
+    function _recordTrusteeUnlock(
+        bytes32 electionId,
+        TrusteeStatus storage ts,
+        uint8 trusteeIndex,
+        bytes calldata decryptionKey
+    ) internal {
+        if (ts.unlocked[trusteeIndex]) {
+            revert TrusteeAlreadyUnlocked(electionId, trusteeIndex);
+        }
+        uint256 len = decryptionKey.length;
+        if (len != QORESEAL_SEED_BYTES && len != ML_KEM_1024_SK_BYTES && len != HYBRID_KEM_SK_BYTES) {
+            revert InvalidDecryptionKeyLength(len);
+        }
+
+        ts.unlocked[trusteeIndex] = true;
+        ts.unlockedCount += 1;
+
+        emit TrusteeKeyPublished(
+            electionId,
+            trusteeIndex,
+            ts.addrs[trusteeIndex],
+            decryptionKey,
+            ts.unlockedCount
+        );
+    }
+
+    function _storeContestTally(
+        bytes32 electionId,
+        uint256 contestIndex,
+        uint32[] calldata votes,
+        uint256 expectedOptions,
+        uint32 ballotsCast,
+        uint8 maxChoices
+    ) internal {
+        if (votes.length != expectedOptions) {
+            revert InvalidTallyOptionCount(contestIndex, votes.length, expectedOptions);
+        }
+        uint256 sumVotes;
+        uint32[] storage dst = _contestTallies[electionId][contestIndex];
+        for (uint256 j = 0; j < expectedOptions; j++) {
+            uint32 v = votes[j];
+            sumVotes += v;
+            dst.push(v);
+        }
+        uint256 maxAllowed = uint256(ballotsCast) * uint256(maxChoices);
+        if (sumVotes > maxAllowed) {
+            revert TallyExceedsBallotsCast(contestIndex, sumVotes, maxAllowed);
         }
     }
 }

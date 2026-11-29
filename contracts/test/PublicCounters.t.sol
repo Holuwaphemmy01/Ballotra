@@ -9,6 +9,7 @@ import {
     ElectionStatus,
     PublicCounters,
     Registrar,
+    Trustee,
     Unauthorized,
     ElectionNotFound,
     InvalidElectionStatus,
@@ -86,6 +87,13 @@ contract PublicCountersTest is Test {
         ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
 
         vm.prank(organiser);
+        ballotra.setTrustees(id, [
+            Trustee({addr: makeAddr("t0"), kemPubkey: new bytes(1568)}),
+            Trustee({addr: makeAddr("t1"), kemPubkey: abi.encodePacked(uint8(1), new bytes(1567))}),
+            Trustee({addr: makeAddr("t2"), kemPubkey: abi.encodePacked(uint8(2), new bytes(1567))})
+        ]);
+
+        vm.prank(organiser);
         ballotra.proposeRoll(id, ROLL_ROOT, eligibleCount);
 
         vm.prank(registrar);
@@ -161,7 +169,7 @@ contract PublicCountersTest is Test {
         assertEq(c.unissuedEligible, 85);
         assertEq(c.uncastPasses, 15);
 
-        // Reverts once closeTime is reached even before closeElection()
+        // Reverts once closeTime is reached even before close()
         vm.warp(closeTime);
         vm.prank(relayer);
         vm.expectRevert(
@@ -255,7 +263,7 @@ contract PublicCountersTest is Test {
         // Cannot cast at/after closeTime
         vm.warp(closeTime);
         vm.expectRevert(
-            abi.encodeWithSelector(VotingWindowEnded.selector, id, closeTime, uint64(block.timestamp))
+            abi.encodeWithSelector(VotingWindowEnded.selector, id, closeTime, closeTime)
         );
         ballotra.harnessIncrementBallotsCast(id);
     }
@@ -273,7 +281,7 @@ contract PublicCountersTest is Test {
         ballotra.harnessIncrementBallotsCast(id);
 
         vm.warp(closeTime);
-        ballotra.closeElection(id);
+        ballotra.close(id);
 
         vm.prank(relayer);
         vm.expectRevert(

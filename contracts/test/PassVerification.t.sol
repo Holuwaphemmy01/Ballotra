@@ -9,6 +9,7 @@ import {
     ElectionStatus,
     PassProof,
     Registrar,
+    Trustee,
     Unauthorized,
     InvalidElectionStatus,
     IssuersNotConfigured,
@@ -169,9 +170,15 @@ contract PassVerificationTest is Test {
         assertEq(stored[1], issuerHashes[1]);
         assertEq(stored[2], issuerHashes[2]);
 
-        // Open election, then issuers are frozen
-        vm.prank(organiser);
+        // Configure trustees and open election, then issuers are frozen
+        vm.startPrank(organiser);
+        ballotra.setTrustees(id, [
+            Trustee({addr: makeAddr("t0"), kemPubkey: _filledBytes(1568, 0x10)}),
+            Trustee({addr: makeAddr("t1"), kemPubkey: _filledBytes(1568, 0x20)}),
+            Trustee({addr: makeAddr("t2"), kemPubkey: _filledBytes(1568, 0x30)})
+        ]);
         ballotra.openElection(id);
+        vm.stopPrank();
 
         vm.prank(organiser);
         vm.expectRevert(

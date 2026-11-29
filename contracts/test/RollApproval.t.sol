@@ -9,6 +9,7 @@ import {
     ElectionStatus,
     Registrar,
     RollStatus,
+    Trustee,
     Unauthorized,
     InvalidAddress,
     InvalidElectionStatus,
@@ -271,11 +272,16 @@ contract RollApprovalTest is Test {
         assertEq(rs.ballotsCast, 0);
         assertEq(uint8(ballotra.getElection(id).status), uint8(ElectionStatus.RollLocked));
 
-        // Configure issuers and openElection succeeds
-        vm.prank(organiser);
+        // Configure issuers + trustees and openElection succeeds
+        vm.startPrank(organiser);
         ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
-        vm.prank(organiser);
+        ballotra.setTrustees(id, [
+            Trustee({addr: makeAddr("t0"), kemPubkey: new bytes(1568)}),
+            Trustee({addr: makeAddr("t1"), kemPubkey: abi.encodePacked(uint8(1), new bytes(1567))}),
+            Trustee({addr: makeAddr("t2"), kemPubkey: abi.encodePacked(uint8(2), new bytes(1567))})
+        ]);
         ballotra.openElection(id);
+        vm.stopPrank();
         assertEq(uint8(ballotra.getElection(id).status), uint8(ElectionStatus.Open));
     }
 

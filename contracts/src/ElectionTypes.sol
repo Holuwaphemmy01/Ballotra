@@ -101,6 +101,31 @@ struct BallotReceipt {
     bytes32 payloadHash;      // keccak256(abi.encode(iv, ciphertext, sealedShares))
 }
 
+/// @notice Trustee authorized to hold 1-of-3 ML-KEM-1024 decryption shares.
+struct Trustee {
+    address addr;        // EVM address for direct unlock or EIP-712 relayer submission
+    bytes kemPubkey;     // 1568 B (ML-KEM-1024) or 1600 B (ML-KEM-1024 + X25519 hybrid)
+}
+
+/// @notice On-chain status of the 3 trustees and post-close unlock progress.
+struct TrusteeStatus {
+    bool configured;
+    uint8 unlockedCount;
+    address[3] addrs;
+    bytes32[3] pubkeyHashes;
+    bool[3] unlocked;
+}
+
+/// @notice Finalized election tally posted after close and >= 2 trustee unlocks.
+struct ElectionResult {
+    bool posted;
+    uint32 ballotsCast;
+    uint32 invalidBallots;
+    uint64 postedAt;
+    address postedBy;
+    bytes32 tallyDigest; // keccak256 over canonical off-chain recount bundle
+}
+
 error Unauthorized();
 error InvalidAddress();
 error ElectionNotFound(bytes32 electionId);
@@ -151,3 +176,18 @@ error InvalidBallotIvLength(uint256 length);
 error InvalidCiphertextLength(uint256 length);
 error InvalidSealedShareLength(uint8 trusteeIndex, uint256 length);
 error ReceiptNotFound(bytes32 electionId, bytes32 receiptCode);
+
+error TrusteesNotConfigured(bytes32 electionId);
+error DuplicateTrustee(address trustee);
+error DuplicateTrusteeKey(bytes32 keyHash);
+error InvalidTrusteePubkeyLength(uint256 length);
+error InvalidTrusteeIndex(uint8 index);
+error InvalidDecryptionKeyLength(uint256 length);
+error TrusteeAlreadyUnlocked(bytes32 electionId, uint8 trusteeIndex);
+error TrusteesNotUnlocked(bytes32 electionId, uint8 unlockedCount);
+error InvalidTallyContestCount(uint256 provided, uint256 expected);
+error InvalidTallyOptionCount(uint256 contestIndex, uint256 provided, uint256 expected);
+error TallyExceedsBallotsCast(uint256 contestIndex, uint256 totalVotes, uint256 maxAllowed);
+error InvalidBallotsExceedCast(uint32 invalidBallots, uint32 ballotsCast);
+error ResultAlreadyPosted(bytes32 electionId);
+error ResultNotPosted(bytes32 electionId);
