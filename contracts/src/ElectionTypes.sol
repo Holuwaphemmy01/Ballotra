@@ -191,3 +191,5 @@ error TallyExceedsBallotsCast(uint256 contestIndex, uint256 totalVotes, uint256 
 error InvalidBallotsExceedCast(uint32 invalidBallots, uint32 ballotsCast);
 error ResultAlreadyPosted(bytes32 electionId);
 error ResultNotPosted(bytes32 electionId);
+error ReentrancyGuard();
+error PageLimitExceeded(uint256 requested, uint256 maxAllowed);

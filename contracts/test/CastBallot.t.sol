@@ -366,6 +366,38 @@ contract CastBallotTest is Test {
         assertEq(ballotra.getPublicCounters(id).ballotsCast, 0);
     }
 
+    function test_CastBallotChecksRunBeforePassAndEffects() public {
+        (bytes32 id, uint64 openTime,) = _setupElection(10, 1);
+
+        // Even before voting opens and with an unverified proof, payload check runs first under CEI.
+        bytes32 passId = keccak256("cei-pass");
+        PassProof memory unverifiedProof = PassProof({
+            signerIndices: [uint8(0), uint8(1)],
+            pubkeys: [pk0, pk1],
+            signatures: [sig0, sig1]
+        });
+        BallotPayload memory badIv = _sampleBallot(1721, 64);
+        badIv.iv = _filledBytes(8, 0x01);
+
+        vm.expectRevert(abi.encodeWithSelector(InvalidBallotIvLength.selector, 8));
+        ballotra.castBallot(id, passId, unverifiedProof, badIv);
+
+        // Once open, a failing PQC precompile staticcall leaves pass unused and ballotsCast unchanged.
+        vm.warp(openTime);
+        BallotPayload memory goodBallot = _sampleBallot(1721, 64);
+        bytes memory msgBytes = ballotra.passMessage(id, passId);
+        vm.mockCall(
+            ballotra.PQC_VERIFY_PRECOMPILE(),
+            abi.encodeWithSignature("pqcVerify(bytes,bytes,bytes)", pk0, sig0, msgBytes),
+            abi.encode(false)
+        );
+        vm.expectRevert();
+        ballotra.castBallot(id, passId, unverifiedProof, goodBallot);
+
+        assertFalse(ballotra.isPassUsed(id, passId));
+        assertEq(ballotra.getPublicCounters(id).ballotsCast, 0);
+    }
+
     function test_UnknownReceiptReverts() public {
         (bytes32 id,,) = _setupElection(10, 1);
         bytes32 missing = keccak256("missing");

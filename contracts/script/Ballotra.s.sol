@@ -9,10 +9,12 @@ import {Ballotra} from "../src/Ballotra.sol";
 contract BallotraScript is Script {
     function run() external returns (Ballotra ballotra) {
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
-        address initialRelayer = vm.envOr("RELAYER_ADDRESS", address(0));
+        address deployer = vm.addr(deployerKey);
+        address initialRelayer = vm.envOr("RELAYER_ADDRESS", deployer);
         vm.startBroadcast(deployerKey);
         ballotra = new Ballotra(initialRelayer);
         vm.stopBroadcast();
         console.log("Ballotra deployed at", address(ballotra));
+        console.log("Initial relayer", initialRelayer);
     }
 }

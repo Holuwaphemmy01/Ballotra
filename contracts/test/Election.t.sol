@@ -23,7 +23,8 @@ import {
     InvalidOptionText,
     InvalidMaxChoices,
     VotingWindowStillOpen,
-    VotingWindowEnded
+    VotingWindowEnded,
+    PageLimitExceeded
 } from "../src/ElectionTypes.sol";
 
 contract ElectionTest is Test {
@@ -455,6 +456,11 @@ contract ElectionTest is Test {
 
         assertEq(ballotra.getElectionIds(3, 2).length, 0);
         assertEq(ballotra.getElectionIds(0, 0).length, 0);
+
+        uint256 maxPage = ballotra.MAX_PAGE_SIZE();
+        assertEq(ballotra.getElectionIds(0, maxPage).length, 3);
+        vm.expectRevert(abi.encodeWithSelector(PageLimitExceeded.selector, maxPage + 1, maxPage));
+        ballotra.getElectionIds(0, maxPage + 1);
     }
 
     function test_RelayerAdminAccessControl() public {

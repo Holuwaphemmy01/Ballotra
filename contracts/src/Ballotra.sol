@@ -75,18 +75,24 @@ import {
     TallyExceedsBallotsCast,
     InvalidBallotsExceedCast,
     ResultAlreadyPosted,
-    ResultNotPosted
+    ResultNotPosted,
+    ReentrancyGuard,
+    PageLimitExceeded
 } from "./ElectionTypes.sol";
 
 /// @title Ballotra
 /// @notice Post-quantum, trust-minimized election registry and lifecycle contract on QoreChain EVM.
 /// @dev Phase 1: election metadata, multi-contest ballot options, schedule, relayer support,
-///      and k-of-n registrar voter-roll Merkle root locking with public audit events.
+///      k-of-n registrar voter-roll locking, 2-of-3 ML-DSA-87 pass checks, encrypted ballot events,
+///      and post-close trustee decryption key publication.
+///      Intentional non-ERC design: Ballotra is a governance/voting registry, not a fungible or
+///      non-fungible token, and intentionally does not implement ERC-20, ERC-721, or ERC-1155.
 contract Ballotra {
     uint256 public constant MAX_TITLE_BYTES = 160;
     uint256 public constant MAX_CONTESTS = 32;
     uint256 public constant MAX_OPTIONS_PER_CONTEST = 64;
     uint256 public constant MAX_REGISTRARS = 16;
+    uint256 public constant MAX_PAGE_SIZE = 100;
     uint256 public constant ML_DSA_87_PUBKEY_BYTES = 2592;
     uint256 public constant ML_DSA_87_SIG_BYTES = 4627;
     uint256 public constant BALLOT_IV_BYTES = 12;
@@ -118,6 +124,7 @@ contract Ballotra {
 
     address public owner;
     uint256 public electionNonce;
+    uint256 private _reentrancyLock = 1;
 
     mapping(address => bool) public isRelayer;
     mapping(bytes32 => Election) private _elections;
@@ -251,6 +258,21 @@ contract Ballotra {
     modifier onlyOrganiserOrRelayer(bytes32 electionId) {
         _onlyOrganiserOrRelayer(electionId);
         _;
+    }
+
+    modifier nonReentrant() {
+        _nonReentrantBefore();
+        _;
+        _nonReentrantAfter();
+    }
+
+    function _nonReentrantBefore() internal {
+        if (_reentrancyLock != 1) revert ReentrancyGuard();
+        _reentrancyLock = 2;
+    }
+
+    function _nonReentrantAfter() internal {
+        _reentrancyLock = 1;
     }
 
     function _onlyOwner() internal view {
@@ -454,7 +476,7 @@ contract Ballotra {
         address registrar,
         bytes calldata pubkey,
         bytes calldata signature
-    ) external {
+    ) external nonReentrant {
         RollStatus storage r = _validateApprovalTarget(electionId, rollRoot, eligibleCount, registrar);
         bytes32 expectedHash = _registrarPqcKeyHash[electionId][registrar];
         if (expectedHash == bytes32(0)) revert PqcKeyNotConfigured(registrar);
@@ -475,7 +497,8 @@ contract Ballotra {
     }
 
     /// @notice Records `delta` newly issued voting passes on-chain without linking pass IDs to members.
-    /// @dev Restricted to authorized relayers; permitted from `RollLocked` through `Open` before `closeTime`.
+    /// @dev Restricted to authorized relayers; requires locked roll, configured issuers & trustees,
+    ///      `RollLocked` or `Open` status, and `block.timestamp < closeTime`.
     function recordPassesIssued(bytes32 electionId, uint32 delta) external onlyRelayer {
         if (delta == 0) revert InvalidPassDelta();
 
@@ -483,11 +506,14 @@ contract Ballotra {
         if (e.status != ElectionStatus.RollLocked && e.status != ElectionStatus.Open) {
             revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Open);
         }
+        RollStatus storage r = _rolls[electionId];
+        if (!r.locked) revert RollNotProposed(electionId);
+        if (!issuersConfigured[electionId]) revert IssuersNotConfigured(electionId);
+        if (!_trustees[electionId].configured) revert TrusteesNotConfigured(electionId);
         if (block.timestamp >= e.closeTime) {
             revert VotingWindowEnded(electionId, e.closeTime, uint64(block.timestamp));
         }
 
-        RollStatus storage r = _rolls[electionId];
         uint64 nextTotal = uint64(r.passesIssued) + uint64(delta);
         if (nextTotal > r.eligibleCount) {
             revert PassesExceedEligible(electionId, nextTotal, r.eligibleCount);
@@ -588,10 +614,11 @@ contract Ballotra {
         bytes32 passId,
         PassProof calldata proof,
         BallotPayload calldata ballot
-    ) external returns (bytes32 receiptCode, uint32 ballotIndex) {
-        ballotIndex = _incrementBallotsCast(electionId);
-        _consumePass(electionId, passId, proof);
+    ) external nonReentrant returns (bytes32 receiptCode, uint32 ballotIndex) {
+        // Checks (all pure, view, and read-only ML-DSA staticcall checks before state writes)
         _validateBallotPayload(ballot);
+        ballotIndex = _checkCanIncrementBallotsCast(electionId);
+        _validatePassCore(electionId, passId, proof, true);
 
         bytes32 payloadHash = keccak256(
             abi.encode(
@@ -606,11 +633,15 @@ contract Ballotra {
             abi.encodePacked(RECEIPT_DOMAIN, block.chainid, address(this), electionId, passId, payloadHash, ballotIndex)
         );
 
+        // Effects
+        _usedPasses[electionId][passId] = true;
+        _rolls[electionId].ballotsCast = ballotIndex;
         _receipts[electionId][receiptCode] = BallotReceipt({
             ballotIndex: ballotIndex,
             payloadHash: payloadHash
         });
 
+        emit PassConsumed(electionId, passId, proof.signerIndices);
         emit BallotCast(
             electionId,
             ballotIndex,
@@ -894,8 +925,11 @@ contract Ballotra {
         return _electionIds.length;
     }
 
-    /// @notice Paginated slice of election IDs in creation order.
+    /// @notice Paginated slice of election IDs in creation order (capped at `MAX_PAGE_SIZE`).
     function getElectionIds(uint256 offset, uint256 limit) external view returns (bytes32[] memory page) {
+        if (limit > MAX_PAGE_SIZE) {
+            revert PageLimitExceeded(limit, MAX_PAGE_SIZE);
+        }
         uint256 total = _electionIds.length;
         if (offset >= total || limit == 0) return new bytes32[](0);
 
@@ -1027,8 +1061,8 @@ contract Ballotra {
         return abi.decode(ret, (bool));
     }
 
-    /// @dev Enforces live voting window and `ballotsCast + 1 <= passesIssued <= eligibleCount`.
-    function _incrementBallotsCast(bytes32 electionId) internal returns (uint32 newBallotsCast) {
+    /// @dev Verifies live voting window and pass capacity, returning checked `ballotsCast + 1`.
+    function _checkCanIncrementBallotsCast(bytes32 electionId) internal view returns (uint32 nextBallotsCast) {
         Election storage e = _requireElection(electionId);
         if (e.status != ElectionStatus.Open) {
             revert InvalidElectionStatus(electionId, e.status, ElectionStatus.Open);
@@ -1045,10 +1079,13 @@ contract Ballotra {
             revert BallotsExceedPasses(electionId, r.ballotsCast, r.passesIssued);
         }
 
-        unchecked {
-            newBallotsCast = r.ballotsCast + 1;
-        }
-        r.ballotsCast = newBallotsCast;
+        nextBallotsCast = r.ballotsCast + 1;
+    }
+
+    /// @dev Enforces live voting window and `ballotsCast + 1 <= passesIssued <= eligibleCount`.
+    function _incrementBallotsCast(bytes32 electionId) internal returns (uint32 newBallotsCast) {
+        newBallotsCast = _checkCanIncrementBallotsCast(electionId);
+        _rolls[electionId].ballotsCast = newBallotsCast;
     }
 
     /// @dev Verifies 2-of-3 distinct ML-DSA-87 issuer signatures and marks `passId` spent.

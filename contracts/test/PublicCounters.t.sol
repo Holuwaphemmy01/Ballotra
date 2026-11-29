@@ -17,7 +17,9 @@ import {
     InvalidPassDelta,
     PassesExceedEligible,
     BallotsExceedPasses,
-    VotingWindowNotStarted
+    VotingWindowNotStarted,
+    IssuersNotConfigured,
+    TrusteesNotConfigured
 } from "../src/ElectionTypes.sol";
 
 /// @dev Test-only harness exposing internal `_incrementBallotsCast` without adding
@@ -187,6 +189,45 @@ contract PublicCountersTest is Test {
             abi.encodeWithSelector(InvalidElectionStatus.selector, id2, ElectionStatus.Cancelled, ElectionStatus.Open)
         );
         ballotra.recordPassesIssued(id2, 1);
+    }
+
+    function test_RecordPassesRequiresIssuersAndTrustees() public {
+        (bytes32 id,,) = _createDraftElection();
+
+        Registrar[] memory regs = new Registrar[](1);
+        regs[0] = Registrar({addr: registrar, pqcKeyHash: bytes32(0)});
+        vm.prank(organiser);
+        ballotra.setRegistrars(id, regs, 1);
+
+        vm.prank(organiser);
+        ballotra.proposeRoll(id, ROLL_ROOT, ELIGIBLE);
+        vm.prank(registrar);
+        ballotra.approveRoll(id, ROLL_ROOT, ELIGIBLE);
+
+        // Roll is locked, but issuers are not configured yet
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(IssuersNotConfigured.selector, id));
+        ballotra.recordPassesIssued(id, 1);
+
+        // Configure issuers; trustees still not configured
+        vm.prank(organiser);
+        ballotra.setIssuers(id, [keccak256("iss-0"), keccak256("iss-1"), keccak256("iss-2")]);
+
+        vm.prank(relayer);
+        vm.expectRevert(abi.encodeWithSelector(TrusteesNotConfigured.selector, id));
+        ballotra.recordPassesIssued(id, 1);
+
+        // Configure trustees; now pre-open issuance succeeds
+        vm.prank(organiser);
+        ballotra.setTrustees(id, [
+            Trustee({addr: makeAddr("t0"), kemPubkey: new bytes(1568)}),
+            Trustee({addr: makeAddr("t1"), kemPubkey: abi.encodePacked(uint8(1), new bytes(1567))}),
+            Trustee({addr: makeAddr("t2"), kemPubkey: abi.encodePacked(uint8(2), new bytes(1567))})
+        ]);
+
+        vm.prank(relayer);
+        ballotra.recordPassesIssued(id, 1);
+        assertEq(ballotra.getPublicCounters(id).passesIssued, 1);
     }
 
     function test_RecordPassesIssuedCapAndOverflowGuard() public {

@@ -32,6 +32,7 @@ import {
   unifiedAccountFromSeed,
   type UnifiedAccount,
 } from "@qorechain/sdk";
+import { getAddress, isAddress } from "viem";
 import { evmWindowCost, evmWindowStatus } from "@qorechain/evm";
 
 // The public endpoints come from the SDK's network presets. Set
@@ -108,8 +109,9 @@ async function status(): Promise<void> {
   if (!w.found) {
     console.log("window:   none (run: pnpm window open)");
   } else {
+    const targets = w.allowedTargets?.length ? w.allowedTargets.join(", ") : "any (unscoped)";
     console.log(
-      `window:   ${w.live ? "live" : "not usable"}; ${w.remainingBlocks} blocks, ${w.remainingTxs} txs, ${w.remainingValue} uqor left`,
+      `window:   ${w.live ? "live" : "not usable"}; ${w.remainingBlocks} blocks, ${w.remainingTxs} txs, ${w.remainingValue} uqor left; targets: ${targets}`,
     );
   }
 }
@@ -147,20 +149,46 @@ async function register(): Promise<void> {
   console.log(`registered: ${await broadcast(acc, "classical", [msg])}`);
 }
 
+function parseTargets(): string[] {
+  const idx = process.argv.indexOf("--targets");
+  const raw = (idx >= 0 ? process.argv[idx + 1] : undefined) ?? process.env.QORE_WINDOW_TARGETS ?? "";
+  if (!raw.trim()) return [];
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const t = part.trim();
+    if (!t) continue;
+    if (!isAddress(t)) {
+      throw new Error(`Invalid EVM target address in allowedTargets: "${t}"`);
+    }
+    const checksummed = getAddress(t);
+    if (!out.includes(checksummed)) out.push(checksummed);
+  }
+  return out;
+}
+
 async function open(): Promise<void> {
   const net = network();
   const acc = await account();
   const blocks = BigInt(process.env.QORE_WINDOW_BLOCKS ?? "600");
   const maxTxs = BigInt(process.env.QORE_WINDOW_TXS ?? "5");
+  const allowedTargets = parseTargets();
   // Each admitted transaction may consume value + gas limit x fee cap. Size the
   // window for `maxTxs` transactions of up to 3,000,000 gas at a 250 gwei fee cap
   // (tools commonly set the cap near twice the 100 gwei base fee).
   const perTx = evmWindowCost({ gas: 3_000_000n, maxFeePerGas: 250_000_000_000n });
   const maxValue = BigInt(process.env.QORE_WINDOW_MAX_UQOR ?? (perTx * maxTxs).toString());
-  const msg = openEvmWindowMsg({ sender: acc.cosmos, blocks, maxTxs, maxValue });
+  const msg = openEvmWindowMsg({
+    sender: acc.cosmos,
+    blocks,
+    maxTxs,
+    maxValue,
+    ...(allowedTargets.length > 0 ? { allowedTargets } : {}),
+  });
   console.log(`opened: ${await broadcast(acc, "hybrid", [msg])}`);
-  console.log(`window: ${blocks} blocks, ${maxTxs} txs, ${maxValue} uqor (value plus fees)`);
-  console.log("Opening advanced the account's nonce; deploy now.");
+  console.log(
+    `window: ${blocks} blocks, ${maxTxs} txs, ${maxValue} uqor (value plus fees); targets: ${allowedTargets.length > 0 ? allowedTargets.join(", ") : "any (unscoped)"}`,
+  );
+  console.log("Opening advanced the account's nonce; send EVM txs now.");
 }
 
 async function recoveryCode(): Promise<void> {
